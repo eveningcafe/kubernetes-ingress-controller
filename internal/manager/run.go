@@ -38,6 +38,7 @@ import (
 	"github.com/kong/kubernetes-ingress-controller/v3/internal/konnect"
 	"github.com/kong/kubernetes-ingress-controller/v3/internal/konnect/nodes"
 	"github.com/kong/kubernetes-ingress-controller/v3/internal/license"
+	"github.com/kong/kubernetes-ingress-controller/v3/internal/manager/circuitbreaker"
 	"github.com/kong/kubernetes-ingress-controller/v3/internal/manager/consts"
 	"github.com/kong/kubernetes-ingress-controller/v3/internal/manager/kongconfig"
 	"github.com/kong/kubernetes-ingress-controller/v3/internal/metrics"
@@ -134,6 +135,317 @@ func New(
 		setupLog.WithName("initialize-kong-clients"),
 		adminAPIsDiscoverer,
 		adminAPIClientsFactory,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("unable to build kong api client(s): %w", err)
+	}
+
+	// Get Kong configuration root(s) to validate them and extract Kong's version.
+	kongRoots, err := kongconfig.GetRoots(ctx, setupLog, c.KongAdminInitializationRetries, c.KongAdminInitializationRetryDelay, initialKongClients)
+	if err != nil {
+		return nil, fmt.Errorf("could not retrieve Kong admin root(s): %w", err)
+	}
+
+	kongStartUpConfig, err := kongconfig.ValidateRoots(kongRoots, c.SkipCACertificates)
+	if err != nil {
+		return nil, fmt.Errorf("could not validate Kong admin root(s) configuration: %w", err)
+	}
+	dbMode := kongStartUpConfig.DBMode
+	routerFlavor := kongStartUpConfig.RouterFlavor
+	v := kongStartUpConfig.Version
+
+	kongSemVersion := semver.Version{Major: v.Major(), Minor: v.Minor(), Patch: v.Patch()}
+
+	kongConfig := sendconfig.Config{
+		Version:                       kongSemVersion,
+		InMemory:                      dbMode.IsDBLessMode(),
+		Concurrency:                   c.Concurrency,
+		FilterTags:                    c.FilterTags,
+		SkipCACertificates:            c.SkipCACertificates,
+		EnableReverseSync:             c.EnableReverseSync,
+		ExpressionRoutes:              dpconf.ShouldEnableExpressionRoutes(routerFlavor),
+		SanitizeKonnectConfigDumps:    c.FeatureGates.Enabled(managercfg.SanitizeKonnectConfigDumpsFeature),
+		FallbackConfiguration:         c.FeatureGates.Enabled(managercfg.FallbackConfigurationFeature),
+		UseLastValidConfigForFallback: c.UseLastValidConfigForFallback,
+	}
+
+	setupLog.Info("Configuring and building the controller manager")
+	managerOpts, err := setupManagerOptions(ctx, setupLog, &c, dbMode)
+	if err != nil {
+		return nil, fmt.Errorf("unable to setup manager options: %w", err)
+	}
+
+	mgr, err := ctrl.NewManager(m.kubeconfig, managerOpts)
+	if err != nil {
+		return nil, fmt.Errorf("unable to create controller manager: %w", err)
+	}
+	m.m = mgr
+
+	if err := waitForKubernetesAPIReadiness(ctx, setupLog, mgr); err != nil {
+		return nil, fmt.Errorf("unable to connect to Kubernetes API: %w", err)
+	}
+
+	setupLog.Info("Initializing Dataplane Client")
+	var eventRecorder record.EventRecorder
+	if c.EmitKubernetesEvents {
+		setupLog.Info("Emitting Kubernetes events enabled, creating an event recorder for " + consts.KongClientEventRecorderComponentName)
+		eventRecorder = newEventRecorderForInstance(instanceID, mgr.GetEventRecorderFor(consts.KongClientEventRecorderComponentName))
+	} else {
+		setupLog.Info("Emitting Kubernetes events disabled, discarding all events")
+		// Create an empty record.FakeRecorder with no Events channel to discard all events.
+		eventRecorder = &record.FakeRecorder{}
+	}
+
+	readinessChecker := clients.NewDefaultReadinessChecker(adminAPIClientsFactory, c.GatewayDiscoveryReadinessCheckTimeout, setupLog.WithName("readiness-checker"))
+	clientsManager, err := clients.NewAdminAPIClientsManager(
+		ctx,
+		initialKongClients,
+		readinessChecker,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create AdminAPIClientsManager: %w", err)
+	}
+	clientsManager = clientsManager.WithDBMode(dbMode)
+	clientsManager = clientsManager.WithReconciliationInterval(c.GatewayDiscoveryReadinessCheckInterval)
+	m.clientsManager = clientsManager
+
+	supportRedirectPlugin := kongSemVersion.GTE(versions.KongRedirectPluginCutoff)
+	translatorFeatureFlags := translator.NewFeatureFlags(
+		c.FeatureGates,
+		routerFlavor,
+		c.UpdateStatus,
+		kongStartUpConfig.Version.IsKongGatewayEnterprise(),
+		supportRedirectPlugin,
+		c.CombinedServicesFromDifferentHTTPRoutes,
+	)
+
+	referenceIndexers := ctrlref.NewCacheIndexers(setupLog.WithName("reference-indexers"))
+	cache := store.NewCacheStores()
+	storer := store.New(cache, c.IngressClassName, logger)
+
+	configTranslator, err := translator.NewTranslator(logger, storer, c.KongWorkspace, kongSemVersion, translatorFeatureFlags, NewSchemaServiceGetter(clientsManager),
+		translator.Config{
+			ClusterDomain:         c.ClusterDomain,
+			EnableDrainSupport:    c.EnableDrainSupport,
+			GatewayControllerName: c.GatewayAPIControllerName,
+		},
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create translator: %w", err)
+	}
+
+	setupLog.Info("Setting up admission server")
+	if err := m.setupAdmissionServer(ctx, referenceIndexers, translatorFeatureFlags, storer); err != nil {
+		return nil, err
+	}
+
+	updateStrategyResolver := sendconfig.NewDefaultUpdateStrategyResolver(kongConfig, logger)
+	configurationChangeDetector := sendconfig.NewKongGatewayConfigurationChangeDetector(logger)
+	kongConfigFetcher := configfetcher.NewDefaultKongLastGoodConfigFetcher(translatorFeatureFlags.FillIDs, c.KongWorkspace)
+	fallbackConfigGenerator := fallback.NewGenerator(fallback.NewDefaultCacheGraphProvider(), logger)
+	metricsRecorder := metrics.NewGlobalCtrlRuntimeMetricsRecorder(instanceID)
+
+	var dataplaneClientOpts []dataplane.KongClientOption
+	if dc, ok := diagnosticsClient.Get(); ok {
+		dataplaneClientOpts = append(dataplaneClientOpts, dataplane.WithDiagnosticsClient(dc))
+	}
+	dataplaneClient, err := dataplane.NewKongClient(
+		logger,
+		time.Duration(c.ProxyTimeoutSeconds*float32(time.Second)),
+		kongConfig,
+		eventRecorder,
+		dbMode,
+		clientsManager,
+		updateStrategyResolver,
+		configurationChangeDetector,
+		kongConfigFetcher,
+		configTranslator,
+		&cache,
+		fallbackConfigGenerator,
+		metricsRecorder,
+		dataplaneClientOpts...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize kong data-plane client: %w", err)
+	}
+
+	setupLog.Info("Initializing Dataplane Synchronizer")
+	synchronizer, err := setupDataplaneSynchronizer(logger, mgr, dataplaneClient, c.ProxySyncSeconds, c.InitCacheSyncDuration)
+	if err != nil {
+		return nil, fmt.Errorf("unable to initialize dataplane synchronizer: %w", err)
+	}
+	m.synchronizer = synchronizer
+
+	var kubernetesStatusQueue *status.Queue
+	if c.UpdateStatus {
+		setupLog.Info("Starting Status Updater")
+		kubernetesStatusQueue = status.NewQueue(status.WithBufferSize(c.UpdateStatusQueueBufferSize))
+		dataplaneClient.EnableKubernetesObjectReports(kubernetesStatusQueue)
+	} else {
+		setupLog.Info("Status updates disabled, skipping status updater")
+	}
+
+	setupLog.Info("Initializing Dataplane address Discovery")
+	dataplaneAddressFinder, udpDataplaneAddressFinder, err := setupDataplaneAddressFinder(mgr.GetClient(), c, setupLog)
+	if err != nil {
+		return nil, err
+	}
+
+	setupLog.Info("Starting Enabled Controllers")
+	controllers := setupControllers(
+		ctx,
+		mgr,
+		dataplaneClient,
+		referenceIndexers,
+		dataplaneAddressFinder,
+		udpDataplaneAddressFinder,
+		kubernetesStatusQueue,
+		c,
+		c.FeatureGates,
+		clientsManager,
+		adminAPIsDiscoverer,
+	)
+	for _, c := range controllers {
+		if err := c.MaybeSetupWithManager(mgr); err != nil {
+			return nil, fmt.Errorf("unable to create controller %q: %w", c.Name(), err)
+		}
+	}
+
+	// BUG: kubebuilder (at the time of writing - 3.0.0-rc.1) does not allow this tag anywhere else than main.go
+	// See https://github.com/kubernetes-sigs/kubebuilder/issues/932
+	// +kubebuilder:scaffold:builder
+
+	if c.Konnect.ConfigSynchronizationEnabled {
+		// In case of failures when building Konnect related objects, we're not returning errors as Konnect is not
+		// considered critical feature, and it should not break the basic functionality of the controller.
+
+		// Set up a config status notifier to be used by Konnect related components. Register it with the data plane
+		// client so it can send status updates to Konnect.
+		configStatusNotifier := clients.NewChannelConfigNotifier(logger)
+		dataplaneClient.SetConfigStatusNotifier(configStatusNotifier)
+
+		// Setup Konnect ConfigSynchronizer with manager.
+		konnectConfigSynchronizer, err := setupKonnectConfigSynchronizerWithMgr(
+			ctx,
+			mgr,
+			c,
+			kongConfig,
+			updateStrategyResolver,
+			configStatusNotifier,
+			metricsRecorder,
+		)
+		if err != nil {
+			setupLog.Error(err, "Failed to setup Konnect configuration synchronizer with manager, skipping")
+		} else {
+			dataplaneClient.SetKonnectKongStateUpdater(konnectConfigSynchronizer)
+		}
+
+		// Setup Konnect NodeAgent with manager.
+		if err := setupKonnectNodeAgentWithMgr(
+			c,
+			mgr,
+			configStatusNotifier,
+			clientsManager,
+			setupLog,
+			instanceID,
+		); err != nil {
+			setupLog.Error(err, "Failed to setup Konnect NodeAgent with manager, skipping")
+		}
+	}
+
+	// Setup and inject license getter.
+	licenseGetter, err := setupLicenseGetter(
+		ctx,
+		c,
+		setupLog,
+		mgr,
+		kubernetesStatusQueue,
+	)
+	if err != nil {
+		setupLog.Error(err, "Failed to create a license getter from configuration")
+		return nil, err
+	}
+	if licenseGetter != nil {
+		m.licenseGetter = mo.Some(licenseGetter)
+		setupLog.Info("Inject license getter to config translator",
+			"license_getter_type", fmt.Sprintf("%T", licenseGetter))
+		configTranslator.InjectLicenseGetter(licenseGetter)
+		kongConfigFetcher.InjectLicenseGetter(licenseGetter)
+	}
+
+	setupLog.Info("Finished setting up the controller manager")
+	return m, nil
+}
+
+// NewWithCircuitBreaker is like New, but accepts a circuit breaker tracker for monitoring kubeapi connectivity.
+// This allows the health server to start before the manager is fully initialized, and tracks retry attempts
+// when connecting to kubeapi during startup.
+func NewWithCircuitBreaker(
+	ctx context.Context,
+	instanceID InstanceID,
+	c managercfg.Config,
+	logger logr.Logger,
+	cbTracker *circuitbreaker.Tracker,
+) (*Manager, error) {
+	// Inject logger into the context so it can be used by the controllers and other components without
+	// passing it explicitly when they accept a context.
+	ctx = ctrl.LoggerInto(ctx, logger)
+
+	// Ensure that instance of config is valid, otherwise don't start the manager.
+	if err := c.Validate(); err != nil {
+		return nil, fmt.Errorf("config invalid: %w", err)
+	}
+	existingFeatureGates := managercfg.GetFeatureGatesDefaults()
+	for feature, enabled := range c.FeatureGates {
+		logger.Info("Found configuration option for gated feature", "feature", feature, "enabled", enabled)
+		if _, ok := existingFeatureGates[feature]; !ok {
+			return nil, fmt.Errorf("%s is not a valid feature, please see the documentation: %s", feature, managercfg.DocsURL)
+		}
+	}
+
+	m := &Manager{
+		cfg: c,
+	}
+	diagnosticsClient := m.setupDiagnostics(ctx, c)
+	setupLog := logger.WithName("setup")
+	setupLog.Info("Starting controller manager", "release", metadata.Release, "repo", metadata.Repo, "commit", metadata.Commit)
+	setupLog.Info("The ingress class name has been set", "value", c.IngressClassName)
+
+	gateway.SetControllerName(gatewayapi.GatewayController(c.GatewayAPIControllerName))
+
+	setupLog.Info("Getting the Kubernetes client configuration")
+	if c.KubeRestConfig != nil {
+		setupLog.Info("Using KubeRestConfig from configuration")
+		m.kubeconfig = c.KubeRestConfig
+	} else {
+		setupLog.Info("Using Kubeconfig based on fields from configuration")
+		kubeconfigConstructed, err := k8s.GetKubeconfig(c)
+		if err != nil {
+			return nil, fmt.Errorf("get kubeconfig from file %q: %w", c.KubeconfigPath, err)
+		}
+		m.kubeconfig = kubeconfigConstructed
+	}
+
+	adminAPIsDiscoverer, err := adminapi.NewDiscoverer(sets.New(c.KongAdminSvcPortNames...))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create admin apis discoverer: %w", err)
+	}
+
+	if err = c.Resolve(); err != nil {
+		return nil, fmt.Errorf("failed to resolve configuration: %w", err)
+	}
+
+	adminAPIClientsFactory := adminapi.NewClientFactoryForWorkspace(logger, c.KongWorkspace, c.KongAdminAPIConfig, c.KongAdminToken)
+
+	setupLog.Info("Getting the kong admin api client configuration")
+	// Use circuit breaker aware version that updates the tracker on retries.
+	initialKongClients, err := adminAPIClientsWithCircuitBreaker(
+		ctx,
+		c,
+		setupLog.WithName("initialize-kong-clients"),
+		adminAPIsDiscoverer,
+		adminAPIClientsFactory,
+		cbTracker,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("unable to build kong api client(s): %w", err)

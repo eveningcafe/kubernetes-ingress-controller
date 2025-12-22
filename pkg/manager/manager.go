@@ -10,6 +10,7 @@ import (
 
 	"github.com/kong/kubernetes-ingress-controller/v3/internal/clients"
 	managerinternal "github.com/kong/kubernetes-ingress-controller/v3/internal/manager"
+	"github.com/kong/kubernetes-ingress-controller/v3/internal/manager/circuitbreaker"
 	managercfg "github.com/kong/kubernetes-ingress-controller/v3/pkg/manager/config"
 	"github.com/kong/kubernetes-ingress-controller/v3/pkg/telemetry"
 )
@@ -25,6 +26,23 @@ type Manager struct {
 // NewManager creates a new instance of the Kong Ingress Controller. It does not start the controller.
 func NewManager(ctx context.Context, id ID, logger logr.Logger, cfg managercfg.Config) (*Manager, error) {
 	m, err := managerinternal.New(ctx, id, cfg, logger)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create manager: %w", err)
+	}
+
+	return &Manager{
+		id:      id,
+		cfg:     cfg,
+		logger:  logger.WithValues("managerID", id.String()),
+		manager: m,
+	}, nil
+}
+
+// NewManagerWithCircuitBreaker creates a new instance of the Kong Ingress Controller with circuit breaker support.
+// The circuit breaker tracker is used to track kubeapi connectivity status and export metrics.
+// This is used when the health server needs to start before the manager is fully initialized.
+func NewManagerWithCircuitBreaker(ctx context.Context, id ID, logger logr.Logger, cfg managercfg.Config, cbTracker *circuitbreaker.Tracker) (*Manager, error) {
+	m, err := managerinternal.NewWithCircuitBreaker(ctx, id, cfg, logger, cbTracker)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create manager: %w", err)
 	}

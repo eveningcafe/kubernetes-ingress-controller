@@ -30,6 +30,7 @@ import (
 	"github.com/kong/kubernetes-ingress-controller/v3/internal/adminapi"
 	"github.com/kong/kubernetes-ingress-controller/v3/internal/admission"
 	"github.com/kong/kubernetes-ingress-controller/v3/internal/clients"
+	"github.com/kong/kubernetes-ingress-controller/v3/internal/manager/circuitbreaker"
 	ctrllicense "github.com/kong/kubernetes-ingress-controller/v3/internal/controllers/license"
 	ctrlref "github.com/kong/kubernetes-ingress-controller/v3/internal/controllers/reference"
 	"github.com/kong/kubernetes-ingress-controller/v3/internal/dataplane"
@@ -238,6 +239,94 @@ func generateLeaderElectionIdentity() (string, error) {
 	return fmt.Sprintf("%s_%s", hostname, id), nil
 }
 
+// createKubeClientWithCircuitBreaker creates a Kubernetes client with circuit breaker
+// pattern for handling temporary kubeapi unavailability. This is particularly important
+// for etcd-based leader election scenarios where the controller should be able to start
+// and participate in leader election even when kubeapi is temporarily unavailable.
+//
+// The circuit breaker uses exponential backoff with configurable retry limits.
+// When using etcd backend for leader election, this allows the controller to wait
+// for kubeapi to become available rather than failing immediately.
+//
+// If cbTracker is provided, it will be updated with retry state for metrics export.
+func createKubeClientWithCircuitBreakerTracked(ctx context.Context, c managercfg.Config, logger logr.Logger, cbTracker *circuitbreaker.Tracker) (client.Client, error) {
+	// Configuration for circuit breaker
+	const (
+		initialBackoff    = 5 * time.Second
+		maxBackoff        = 2 * time.Minute
+		backoffMultiplier = 1.5
+	)
+
+	// For etcd-based leader election, use longer retry duration
+	// to allow time for kubeapi to become available.
+	maxRetryDuration := 5 * time.Minute
+	if c.LeaderElectionBackend == managercfg.LeaderElectionBackendEtcd {
+		// Use much longer timeout for etcd-based leader election
+		// since the controller can still participate in leader election via etcd
+		maxRetryDuration = 30 * time.Minute
+		logger.Info("Using extended kubeapi retry timeout for etcd-based leader election",
+			"maxRetryDuration", maxRetryDuration,
+		)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, maxRetryDuration)
+	defer cancel()
+
+	var kubeClient client.Client
+	currentBackoff := initialBackoff
+
+	err := retry.Do(
+		func() error {
+			var err error
+			kubeClient, err = k8s.GetKubeClient(c)
+			if err != nil {
+				return err
+			}
+			return nil
+		},
+		retry.Context(ctx),
+		retry.Attempts(0), // Unlimited attempts within context timeout
+		retry.DelayType(func(n uint, err error, config *retry.Config) time.Duration {
+			delay := currentBackoff
+			currentBackoff = time.Duration(float64(currentBackoff) * backoffMultiplier)
+			if currentBackoff > maxBackoff {
+				currentBackoff = maxBackoff
+			}
+			return delay
+		}),
+		retry.LastErrorOnly(true),
+		retry.OnRetry(func(n uint, err error) {
+			logger.Info("Kubernetes API not available, retrying...",
+				"attempt", n+1,
+				"error", err.Error(),
+				"nextBackoff", currentBackoff,
+			)
+			// Update circuit breaker tracker if provided
+			if cbTracker != nil {
+				cbTracker.Open(err)
+			}
+		}),
+	)
+
+	if err != nil {
+		return nil, fmt.Errorf("circuit breaker timeout: failed to connect to Kubernetes API after %v: %w",
+			maxRetryDuration, err)
+	}
+
+	// Close the circuit breaker on success
+	if cbTracker != nil {
+		cbTracker.Close()
+	}
+
+	logger.Info("Successfully connected to Kubernetes API")
+	return kubeClient, nil
+}
+
+// createKubeClientWithCircuitBreaker is a convenience wrapper that doesn't use tracking.
+func createKubeClientWithCircuitBreaker(ctx context.Context, c managercfg.Config, logger logr.Logger) (client.Client, error) {
+	return createKubeClientWithCircuitBreakerTracked(ctx, c, logger, nil)
+}
+
 func leaderElectionEnabled(logger logr.Logger, c managercfg.Config, dbmode dpconf.DBMode) bool {
 	if c.LeaderElectionForce == managercfg.LeaderElectionEnabled {
 		logger.Info("leader election forcibly enabled")
@@ -246,6 +335,12 @@ func leaderElectionEnabled(logger logr.Logger, c managercfg.Config, dbmode dpcon
 	if c.LeaderElectionForce == managercfg.LeaderElectionDisabled {
 		logger.Info("leader election forcibly disabled")
 		return false
+	}
+	// When using etcd backend, always enable leader election.
+	// The whole point of etcd-based leader election is to have HA, so it must be enabled.
+	if c.LeaderElectionBackend == managercfg.LeaderElectionBackendEtcd {
+		logger.Info("etcd backend configured, enabling leader election")
+		return true
 	}
 	if c.Konnect.ConfigSynchronizationEnabled {
 		logger.Info("Konnect config synchronisation enabled, enabling leader election")
@@ -404,6 +499,10 @@ func generateAddressFinderGetter(mgrc client.Client, publishServiceNn k8stypes.N
 // to create the list of clients.
 // When a headless service name is provided via --kong-admin-svc then that is used
 // to obtain a list of endpoints via EndpointSlice lookup in kubernetes API.
+//
+// When using etcd-based leader election, this function implements a circuit breaker
+// pattern for Kubernetes API connectivity, allowing the controller to wait for kubeapi
+// to become available rather than failing immediately.
 func adminAPIClients(
 	ctx context.Context,
 	c managercfg.Config,
@@ -411,10 +510,27 @@ func adminAPIClients(
 	discoverer *adminapi.Discoverer,
 	factory adminapi.ClientFactory,
 ) ([]*adminapi.Client, error) {
+	return adminAPIClientsWithCircuitBreaker(ctx, c, logger, discoverer, factory, nil)
+}
+
+// adminAPIClientsWithCircuitBreaker is like adminAPIClients but accepts a circuit breaker
+// tracker for monitoring kubeapi connectivity status.
+func adminAPIClientsWithCircuitBreaker(
+	ctx context.Context,
+	c managercfg.Config,
+	logger logr.Logger,
+	discoverer *adminapi.Discoverer,
+	factory adminapi.ClientFactory,
+	cbTracker *circuitbreaker.Tracker,
+) ([]*adminapi.Client, error) {
 	// If kong-admin-svc flag has been specified then use it to get the list
 	// of Kong Admin API endpoints.
 	if kongAdminSvc, ok := c.KongAdminSvc.Get(); ok {
-		kubeClient, err := k8s.GetKubeClient(c)
+		// Create Kubernetes client with circuit breaker pattern.
+		// This is important for etcd-based leader election scenarios where kubeapi
+		// may be temporarily unavailable during startup.
+		// Pass the tracker to update metrics during retries.
+		kubeClient, err := createKubeClientWithCircuitBreakerTracked(ctx, c, logger, cbTracker)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get kubernetes client: %w", err)
 		}
@@ -501,7 +617,10 @@ func AdminAPIClientFromServiceDiscovery(
 	err := retry.Do(func() error {
 		s, err := discoverer.GetAdminAPIsForService(ctx, kubeClient, kongAdminSvcNN)
 		if err != nil {
-			return retry.Unrecoverable(err)
+			// Don't mark kubeapi connectivity errors as unrecoverable - allow retrying.
+			// This is important for circuit breaker pattern when kubeapi is temporarily unavailable.
+			logger.Info("Failed to discover admin APIs, will retry", "error", err.Error())
+			return err
 		}
 		if s.Len() == 0 {
 			return NoAvailableEndpointsError{serviceNN: kongAdminSvcNN}

@@ -100,3 +100,7 @@ test_etcd_election.go
 
 # Dev deployment manifest for etcd (remove before commit or move to examples/)
 deploy/etcd-election-datastore.yaml
+
+# Dev Dockerfiles
+Dockerfile.cb
+Dockerfile.simple
